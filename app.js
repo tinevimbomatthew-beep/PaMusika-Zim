@@ -1,17 +1,27 @@
 
-require('dotenv').config();
+import 'dotenv/config';
 
-const express = require('express');
-const axios = require('axios');
+import express from 'express';
+import makeWASocket, {
+  DisconnectReason,
+  useMultiFileAuthState
+} from '@whiskeysockets/baileys';
+import { Boom } from '@hapi/boom';
+import path from 'path';
 
 const app = express();
 app.use(express.json());
 
-const TOKEN = process.env.TOKEN;
-const PHONE_ID = process.env.PHONE_ID;
-const VERIFY = process.env.VERIFY_TOKEN;
-
 const PORT = process.env.PORT || 3000;
+const PAIRING_NUMBER = process.env.PAIRING_NUMBER;
+const AUTH_DIR =
+  process.env.AUTH_DIR || '/data/auth_info_baileys';
+
+const WEBSITE =
+  'https://tinevimbomatthew-beep.github.io/PaMusika-Zim/';
+
+let currentSocket;
+let reconnecting = false;
 
 const MAIN_MENU =
   'Welcome to PaMusika Zimbabwe! 🇿🇼🛒\n\n' +
@@ -21,165 +31,189 @@ const MAIN_MENU =
   '2 - Find Services 🔧\n' +
   '3 - Become a Seller 🏪\n' +
   '4 - How PaMusika Works ℹ️\n' +
-  '5 - Contact Support 📞';
+  '5 - Contact Support 📞\n\n' +
+  'Type MENU at any time to return here.';
 
-async function send(to, message) {
-  if (!TOKEN || !PHONE_ID) {
-    throw new Error('Missing TOKEN or PHONE_ID.');
+async function handleMessage(sock, message) {
+  if (!message.message || message.key.fromMe) return;
+
+  const jid = message.key.remoteJid;
+
+  // Ignore groups and broadcast messages
+  if (!jid || jid.endsWith('@g.us') || jid === 'status@broadcast') {
+    return;
   }
 
-  await axios.post(
-    `https://graph.facebook.com/v21.0/${PHONE_ID}/messages`,
-    {
-      messaging_product: 'whatsapp',
-      recipient_type: 'individual',
-      to,
-      type: 'text',
-      text: {
-        preview_url: false,
-        body: message
-      }
-    },
-    {
-      headers: {
-        Authorization: `Bearer ${TOKEN}`,
-        'Content-Type': 'application/json'
-      },
-      timeout: 15000
-    }
-  );
+  const text =
+    message.message.conversation ||
+    message.message.extendedTextMessage?.text ||
+    '';
+
+  const input = text.trim().toLowerCase();
+
+  if (!input) return;
+
+  console.log(`Incoming message from ${jid}: ${input}`);
+
+  let reply;
+
+  if (['hi', 'hello', 'hey', 'hie', 'start', 'menu', '0'].includes(input)) {
+    reply = MAIN_MENU;
+  }
+
+  else if (input === '1') {
+    reply =
+      '🛍️ FIND PRODUCTS\n\n' +
+      'What product are you looking for?\n\n' +
+      'Examples: tomatoes, phones, clothes, furniture or groceries.\n\n' +
+      'Our live product search is still being connected.\n\n' +
+      'Visit PaMusika: ' + WEBSITE +
+      '\nReply MENU for the main menu.';
+  }
+
+  else if (input === '2') {
+    reply =
+      '🔧 FIND SERVICES\n\n' +
+      'What service do you need?\n\n' +
+      'Examples: plumbing, hairdressing, transport, cleaning or repairs.\n\n' +
+      'Our live service search is still being connected.\n\n' +
+      'Reply MENU for the main menu.';
+  }
+
+  else if (input === '3') {
+    reply =
+      '🏪 SELL ON PAMUSIKA!\n\n' +
+      'Do you have products or services to sell?\n\n' +
+      'Register your store through our website:\n' +
+      WEBSITE +
+      '\n\n' +
+      'Reach customers across Zimbabwe with PaMusika!\n\n' +
+      'Reply MENU for the main menu.';
+  }
+
+  else if (input === '4') {
+    reply =
+      'ℹ️ HOW PAMUSIKA WORKS\n\n' +
+      '1. Buyers discover products and services.\n' +
+      '2. They find businesses and sellers.\n' +
+      '3. Buyers contact sellers directly.\n' +
+      '4. Sellers advertise their products and services.\n\n' +
+      'PaMusika connects Zimbabwean buyers and sellers! 🇿🇼\n\n' +
+      'Reply MENU for the main menu.';
+  }
+
+  else if (input === '5') {
+    reply =
+      '📞 PAMUSIKA SUPPORT\n\n' +
+      'Please describe the help you need. Our team will assist you.\n\n' +
+      'Reply MENU for the main menu.';
+  }
+
+  else {
+    reply =
+      'Thanks for your message! 😊\n\n' +
+      'Live marketplace search is not connected yet.\n' +
+      'Visit our website: ' + WEBSITE +
+      '\n\nType MENU to see the available options.';
+  }
+
+  await sock.sendMessage(jid, { text: reply });
 }
 
-app.post('/webhook', async (req, res) => {
-  res.sendStatus(200);
+async function connectWhatsApp() {
+  if (reconnecting) return;
+  reconnecting = true;
 
   try {
-    const msg =
-      req.body.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
+    const { state, saveCreds } =
+      await useMultiFileAuthState(AUTH_DIR);
 
-    if (!msg) return;
+    const sock = makeWASocket({
+      auth: state,
+      printQRInTerminal: false,
+      markOnlineOnConnect: false,
+      syncFullHistory: false,
+      browser: ['PaMusika', 'Chrome', '1.0.0']
+    });
 
-    const from = msg.from;
+    currentSocket = sock;
 
-    if (msg.type !== 'text') {
-      await send(from, 'Please send a text message. 😊');
-      return;
-    }
+    sock.ev.on('creds.update', saveCreds);
 
-    const text = msg.text?.body?.trim().toLowerCase();
+    sock.ev.on('connection.update', async (update) => {
+      const { connection, lastDisconnect } = update;
 
-    if (!text) return;
+      if (connection === 'open') {
+        console.log('✅ PaMusika WhatsApp connected!');
+      }
 
-    console.log(`Message from ${from}: ${text}`);
+      if (connection === 'close') {
+        const statusCode =
+          new Boom(lastDisconnect?.error)?.output?.statusCode;
 
-    if (['hi', 'hello', 'hey', 'hie', 'start', 'menu'].includes(text)) {
-      await send(from, MAIN_MENU);
-    }
+        console.log('WhatsApp connection closed:', statusCode);
 
-    else if (text === '1') {
-      await send(
-        from,
-        '🛍️ FIND PRODUCTS ON PAMUSIKA\n\n' +
-        'What product are you looking for?\n\n' +
-        'For example:\n' +
-        '- Tomatoes\n' +
-        '- Phones\n' +
-        '- Clothes\n' +
-        '- Furniture\n' +
-        '- Groceries\n\n' +
-        'Type the product name you want.\n\n' +
-        'Reply 0 for Main Menu.'
-      );
-    }
+        if (statusCode !== DisconnectReason.loggedOut) {
+          console.log('Reconnecting to WhatsApp...');
+          reconnecting = false;
+          setTimeout(connectWhatsApp, 5000);
+        } else {
+          console.log(
+            'WhatsApp session logged out. Clear the session and link again.'
+          );
+          reconnecting = false;
+        }
+      }
+    });
 
-    else if (text === '2') {
-      await send(
-        from,
-        '🔧 FIND SERVICES ON PAMUSIKA\n\n' +
-        'What service do you need?\n\n' +
-        'For example:\n' +
-        '- Plumbing\n' +
-        '- Hairdressing\n' +
-        '- Transport\n' +
-        '- Cleaning\n' +
-        '- Repairs\n\n' +
-        'Type the service you need.\n\n' +
-        'Reply 0 for Main Menu.'
-      );
-    }
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      if (type !== 'notify') return;
 
-    else if (text === '3') {
-      await send(
-        from,
-        '🏪 SELL ON PAMUSIKA!\n\n' +
-        'Do you have products or services to sell?\n\n' +
-        'PaMusika helps you reach customers across Zimbabwe.\n\n' +
-        'Register your store and advertise what you sell.\n\n' +
-        'Visit our website:\n' +
-        'https://tinevimbomatthew-beep.github.io/PaMusika-Zim/\n\n' +
-        'Reply 0 for Main Menu.'
-      );
-    }
+      for (const message of messages) {
+        try {
+          await handleMessage(sock, message);
+        } catch (error) {
+          console.error('Message handling error:', error.message);
+        }
+      }
+    });
 
-    else if (text === '4') {
-      await send(
-        from,
-        'ℹ️ HOW PAMUSIKA WORKS\n\n' +
-        '1. Buyers search for products or services.\n' +
-        '2. PaMusika helps them discover sellers.\n' +
-        '3. Buyers contact sellers directly on WhatsApp.\n' +
-        '4. Sellers can register and advertise their businesses.\n\n' +
-        'PaMusika connects Zimbabwean buyers and sellers! 🇿🇼\n\n' +
-        'Reply 0 for Main Menu.'
-      );
-    }
-
-    else if (text === '5') {
-      await send(
-        from,
-        '📞 PAMUSIKA SUPPORT\n\n' +
-        'Thank you for contacting PaMusika.\n' +
-        'Please describe the help you need and our team will assist you.\n\n' +
-        'Reply 0 for Main Menu.'
-      );
-    }
-
-    else if (text === '0') {
-      await send(from, MAIN_MENU);
-    }
-
-    else {
-      await send(
-        from,
-        'Thanks! 😊\n\n' +
-        'To help you find what you need, type MENU to see our options or 0 to return to the main menu.'
-      );
+    // Request a pairing code only if this account is not linked
+    if (!state.creds.registered) {
+      if (!PAIRING_NUMBER) {
+        console.error('Set PAIRING_NUMBER in Railway variables.');
+      } else {
+        const code = await sock.requestPairingCode(PAIRING_NUMBER);
+        console.log('================================');
+        console.log('PAMUSIKA WHATSAPP PAIRING CODE:');
+        console.log(code);
+        console.log('================================');
+      }
     }
 
   } catch (error) {
-    console.error(
-      'Webhook error:',
-      error.response?.data || error.message
-    );
-  }
-});
-
-app.get('/webhook', (req, res) => {
-  const mode = req.query['hub.mode'];
-  const token = req.query['hub.verify_token'];
-  const challenge = req.query['hub.challenge'];
-
-  if (mode === 'subscribe' && token === VERIFY && VERIFY) {
-    return res.status(200).send(challenge);
+    console.error('WhatsApp startup error:', error);
+    reconnecting = false;
+    setTimeout(connectWhatsApp, 10000);
+    return;
   }
 
-  return res.sendStatus(403);
-});
+  reconnecting = false;
+}
 
 app.get('/', (req, res) => {
-  res.send('PaMusika Zimbabwe WhatsApp Bot is running! 🇿🇼');
+  res.send('PaMusika WhatsApp Bot is running 🇿🇼');
+});
+
+app.get('/health', (req, res) => {
+  res.json({
+    status: 'running',
+    whatsappConnected:
+      currentSocket?.user ? true : false
+  });
 });
 
 app.listen(PORT, () => {
-  console.log(`PaMusika bot running on port ${PORT}`);
+  console.log(`PaMusika server running on port ${PORT}`);
+  connectWhatsApp();
 });
